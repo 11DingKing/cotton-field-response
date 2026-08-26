@@ -79,9 +79,9 @@ WHERE id=? AND status=? AND version=?`, target, at, id, expected, version)
 	return requireAffected(result, "incident state")
 }
 
-func (q *Queries) AssignIncident(ctx context.Context, id, expertID string, version int64, at string) error {
+func (q *Queries) AssignIncident(ctx context.Context, id, expertID string, fromStatus domain.IncidentStatus, version int64, at string) error {
 	result, err := q.db.ExecContext(ctx, `UPDATE incidents SET assigned_expert=?,status='assigned',version=version+1,updated_at=?
-WHERE id=?`, expertID, at, id)
+WHERE id=? AND status=? AND version=?`, expertID, at, id, fromStatus, version)
 	if err != nil {
 		return classifyWrite(err, "incident assignment")
 	}

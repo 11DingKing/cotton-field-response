@@ -611,3 +611,89 @@ func TestAuditAccessIsManagerOnly(t *testing.T) {
 		t.Fatalf("manager audit events/error = %d/%v", len(events), err)
 	}
 }
+
+func TestConcurrentAssignmentHasSingleWinnerAndReleasesLoserSlots(t *testing.T) {
+	f := newServiceFixture(t)
+	defer f.close()
+	ctx := context.Background()
+	result, err := f.service.SubmitIncident(ctx, f.farmer, f.submitInput("concurrent-assign"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	validated, err := f.service.Transition(ctx, f.tech, result.Incident.ID, domain.StatusValidated, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	triaged, err := f.service.Transition(ctx, f.tech, result.Incident.ID, domain.StatusTriaged, validated.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondExpert := domain.User{ID: "user-expert-two", RegionID: f.bootstrap.RegionID, Name: "第二植保专家",
+		Email: "expert-two@example.test", PasswordHash: f.expert.PasswordHash, Role: domain.RoleExpert,
+		Active: true, CreatedAt: f.clock.Now()}
+	if err := f.store.WithinTx(ctx, func(q *repository.Queries) error { return q.CreateUser(ctx, secondExpert) }); err != nil {
+		t.Fatal(err)
+	}
+	slot := f.clock.Now().Add(time.Hour)
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	var wait sync.WaitGroup
+	assign := func(expertID string) {
+		defer wait.Done()
+		<-start
+		_, err := f.service.AssignExpert(context.Background(), f.tech, AssignInput{IncidentID: result.Incident.ID,
+			ExpertID: expertID, SlotStart: slot, Duration: time.Hour, ExpectedVersion: triaged.Version})
+		results <- err
+	}
+	wait.Add(2)
+	go assign(f.expert.ID)
+	go assign(secondExpert.ID)
+	close(start)
+	wait.Wait()
+	close(results)
+	var success, conflict int
+	for err := range results {
+		switch {
+		case err == nil:
+			success++
+		case errors.Is(err, domain.ErrConflict):
+			conflict++
+		default:
+			t.Errorf("unexpected concurrent assignment error = %v", err)
+		}
+	}
+	if success != 1 || conflict != 1 {
+		t.Fatalf("success/conflict = %d/%d", success, conflict)
+	}
+	current, err := f.service.GetIncident(ctx, f.manager, result.Incident.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != domain.StatusAssigned || current.Version != triaged.Version+1 {
+		t.Fatalf("incident after concurrent assign = %#v", current)
+	}
+	loserID := secondExpert.ID
+	if current.AssignedExpert == secondExpert.ID {
+		loserID = f.expert.ID
+	}
+	if current.AssignedExpert != f.expert.ID && current.AssignedExpert != secondExpert.ID {
+		t.Fatalf("winner expert = %q", current.AssignedExpert)
+	}
+	var reservedAssignments, loserSlots int
+	if err := f.store.Read(ctx, func(q *repository.Queries) error {
+		if err := f.store.DB().QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM assignments WHERE incident_id=? AND status='reserved'", result.Incident.ID).Scan(&reservedAssignments); err != nil {
+			return err
+		}
+		return f.store.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM assignment_slots WHERE expert_id=?", loserID).Scan(&loserSlots)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if reservedAssignments != 1 {
+		t.Fatalf("reserved assignments = %d, want 1 (loser must roll back)", reservedAssignments)
+	}
+	if loserSlots != 0 {
+		t.Fatalf("losing expert still holds %d slots, want 0", loserSlots)
+	}
+}
+

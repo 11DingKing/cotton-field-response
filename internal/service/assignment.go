@@ -49,6 +49,12 @@ func (s *Service) AssignExpert(ctx context.Context, actor domain.User, input Ass
 	if expert.Role != domain.RoleExpert || expert.RegionID != incident.RegionID || !expert.Active {
 		return domain.Assignment{}, domain.ErrForbidden
 	}
+	if input.ExpectedVersion != incident.Version {
+		return domain.Assignment{}, &domain.ConflictError{Resource: "incident", Reason: "version mismatch"}
+	}
+	if err := domain.RequireTransition(incident.ID, incident.Status, domain.StatusAssigned); err != nil {
+		return domain.Assignment{}, err
+	}
 	now := s.clock.Now()
 	item := domain.Assignment{ID: identity.New("assignment"), IncidentID: incident.ID, ExpertID: expert.ID,
 		SlotStart: input.SlotStart.UTC(), SlotEnd: input.SlotStart.Add(input.Duration).UTC(),
@@ -60,7 +66,7 @@ func (s *Service) AssignExpert(ctx context.Context, actor domain.User, input Ass
 		if err := q.CreateAssignment(ctx, item); err != nil {
 			return err
 		}
-		if err := q.AssignIncident(ctx, incident.ID, expert.ID, incident.Version, now.Format(timeLayout)); err != nil {
+		if err := q.AssignIncident(ctx, incident.ID, expert.ID, incident.Status, incident.Version, now.Format(timeLayout)); err != nil {
 			return err
 		}
 		return q.CreateAudit(ctx, event)
